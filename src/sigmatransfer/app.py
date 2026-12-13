@@ -22,13 +22,13 @@ class AppContext:
         self.service.on_blocked = self._on_blocked
         self.server = TransferServer(self.config, self.service, self.log)
         self.discovery = Discovery(
-            device_id=self.config.device_id,
             device_name=self.config.device_name,
             http_port=self.config.http_port,
             udp_port=self.config.discovery_port,
             on_change=self._on_peers_changed,
             logger=self.log,
         )
+        self.service.peer_source = self._known_peers
         self._log_lock = threading.Lock()
         self._log_path = app_dir() / "sigma.log"
 
@@ -48,6 +48,12 @@ class AppContext:
             pass
 
     # ---------------- 事件 ----------------
+    def _known_peers(self) -> list[dict[str, object]]:
+        return [
+            {"id": p.id, "name": p.name, "ip": p.ip, "port": p.port}
+            for p in self.discovery.snapshot()
+        ]
+
     def _on_blocked(self, ip: str, share_id: str) -> None:
         self.events.put(("blocked", {"ip": ip, "share_id": share_id}))
 

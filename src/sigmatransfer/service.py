@@ -32,6 +32,7 @@ class ShareService:
         self.config = config
         self.log = log or (lambda _m: None)
         self.on_blocked: Callable[[str, str], None] | None = None
+        self.peer_source: Callable[[], list[dict[str, Any]]] | None = None
         self._failures: dict[str, int] = {}
         self._tokens: dict[str, tuple[str, float]] = {}
 
@@ -53,6 +54,8 @@ class ShareService:
             "protected": protected,
             "authorized": authorized,
             "shares": shares,
+            # 邻居列表用于 UDP 广播不通时补齐设备发现
+            "peers": self.peer_source() if self.peer_source is not None else [],
         }
 
     def _token_valid(self, token: str) -> bool:

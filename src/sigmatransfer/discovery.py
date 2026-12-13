@@ -6,10 +6,12 @@ import json
 import socket
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 from . import APP_NAME, PROTOCOL_VERSION
+from .network import local_ipv4_addresses
 
 BEACON_INTERVAL = 2.0
 PEER_TIMEOUT = 8.0
@@ -38,14 +40,14 @@ class Discovery:
 
     def __init__(
         self,
-        device_id: str,
         device_name: str,
         http_port: int,
         udp_port: int,
         on_change: Callable[[], None] | None = None,
         logger: Callable[[str], None] | None = None,
     ) -> None:
-        self.device_id = device_id
+        # 每次运行使用独立标识，避免拷贝同一份配置的两台机器互相忽略
+        self.device_id = uuid.uuid4().hex
         self.device_name = device_name
         self.http_port = http_port
         self.udp_port = udp_port
@@ -58,6 +60,9 @@ class Discovery:
         self._threads: list[threading.Thread] = []
         self._send_sock: socket.socket | None = None
         self._recv_sock: socket.socket | None = None
+        self._reply_at: dict[str, float] = {}
+        self._targets: list[str] = []
+        self._targets_at = 0.0
         self.error: str = ""
 
     @property
@@ -127,15 +132,47 @@ class Discovery:
         }
         return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
+    def _broadcast_targets(self) -> list[str]:
+        now = time.time()
+        if self._targets and now - self._targets_at < 30.0:
+            return self._targets
+        targets = {"255.255.255.255", "127.0.0.1"}
+        for ip in local_ipv4_addresses():
+            parts = ip.split(".")
+            if len(parts) == 4 and not ip.startswith("127."):
+                # 常见 /24 网段的定向广播，兼顾多网卡/VPN 场景
+                targets.add(".".join(parts[:3] + ["255"]))
+        self._targets = sorted(targets)
+        self._targets_at = now
+        return self._targets
+
     def _send_packet(self, data: bytes) -> None:
         sock = self._send_sock
         if sock is None:
             return
-        for target in ("255.255.255.255", "127.0.0.1"):
+        for target in self._broadcast_targets():
             try:
                 sock.sendto(data, (target, self.udp_port))
             except OSError:
                 pass
+
+    def _reply_direct(self, ip: str) -> None:
+        """把自己的广播直接单播回给来源，解决对方网卡选择错误导致收不到的问题。"""
+        if not self.announce:
+            return
+        now = time.time()
+        if now - self._reply_at.get(ip, 0.0) < 4.0:
+            return
+        self._reply_at[ip] = now
+        payload = json.loads(self._beacon_payload().decode("utf-8"))
+        payload["direct"] = True
+        sock = self._send_sock
+        if sock is None:
+            return
+        try:
+            sock.sendto(json.dumps(payload, ensure_ascii=False).encode("utf-8"), (ip, self.udp_port))
+        except OSError:
+            pass
 
     def _broadcast_loop(self) -> None:
         while not self._stop.is_set():
@@ -216,8 +253,40 @@ class Discovery:
                     existing.name = str(data.get("name") or ip)
                     changed = True
                 existing.last_seen = time.time()
+        if not data.get("direct"):
+            self._reply_direct(ip)
         if changed and self.on_change:
             self.on_change()
+
+    def learn(self, items: list[dict[str, Any]] | None) -> bool:
+        """学习其他设备通过接口返回的邻居列表（UDP 广播不通时的兜底）。"""
+        if not items:
+            return False
+        now = time.time()
+        changed = False
+        with self._lock:
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                peer_id = str(item.get("id") or "")
+                ip = str(item.get("ip") or "")
+                port = item.get("port")
+                if not peer_id or peer_id == self.device_id or not ip or not isinstance(port, int):
+                    continue
+                name = str(item.get("name") or ip)
+                existing = self.peers.get(peer_id)
+                if existing is None:
+                    self.peers[peer_id] = Peer(id=peer_id, name=name, ip=ip, port=port)
+                    changed = True
+                    self.log(f"发现设备 {name} ({ip}:{port})")
+                else:
+                    if existing.ip != ip or existing.port != port or existing.name != name:
+                        existing.ip, existing.port, existing.name = ip, port, name
+                        changed = True
+                    existing.last_seen = now
+        if changed and self.on_change:
+            self.on_change()
+        return changed
 
     def _cleanup_loop(self) -> None:
         while not self._stop.wait(2.0):
@@ -228,6 +297,9 @@ class Discovery:
                     if now - peer.last_seen > PEER_TIMEOUT:
                         del self.peers[peer_id]
                         changed = True
+                for ip, stamp in list(self._reply_at.items()):
+                    if now - stamp > 60:
+                        self._reply_at.pop(ip, None)
             if changed and self.on_change:
                 self.on_change()
 

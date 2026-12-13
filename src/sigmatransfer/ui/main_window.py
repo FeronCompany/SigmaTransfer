@@ -56,6 +56,7 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
         self.info_seq = 0
         self._info_pending = False
         self._auth_prompt_open = False
+        self._gossip_at: dict[str, float] = {}
 
         self.title(APP_TITLE)
         apply_window_icon(self)
@@ -187,6 +188,13 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
         self._refresh_server_status()
         self._refresh_peers()
 
+    def _refresh_self_status(self) -> None:
+        count = len(self.ctx.config.enabled_shares())
+        if self.ctx.server.running:
+            self.self_status_var.set(f"本机：共享中 · {count} 个文件夹（本机不会出现在下方列表中）")
+        else:
+            self.self_status_var.set("本机：共享已关闭（本机不会出现在下方列表中）")
+
     def _refresh_server_status(self) -> None:
         running = self.ctx.server.running
         if running:
@@ -200,6 +208,7 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
             self.status_text.configure(text="共享已关闭")
             self.address_text.configure(text="")
             self.power_btn.configure(text="▶  开启共享", bg="#1f9d55", activebackground="#17834a")
+        self._refresh_self_status()
         self.ctx.config.save()
 
     # ================= 异步与事件 =================
@@ -266,6 +275,7 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
         try:
             self._refresh_peers()
             self._check_current_peer_online()
+            self._gossip_peers()
             if self._should_auto_refresh_remote():
                 self._remote_refresh_at = time.time() + 6.0
                 self._refresh_view(silent=True)
@@ -295,6 +305,7 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
         if kind == "peers":
             self._refresh_peers()
             self._check_current_peer_online()
+            self._gossip_peers()
         elif kind == "blocked" and isinstance(payload, dict):
             self._refresh_blocked()
             ip = str(payload.get("ip", ""))

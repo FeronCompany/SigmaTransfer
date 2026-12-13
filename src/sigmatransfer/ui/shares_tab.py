@@ -106,6 +106,8 @@ class SharesTabMixin:
             else "访问分享码：未设置（局域网内任何人都可访问全部共享目录）"
         )
         self._set_footer(f"已配置 {total} 个共享目录 · 访问分享码{'已设置' if configured else '未设置'}")
+        if hasattr(self, "self_status_var"):
+            self._refresh_self_status()
 
     def _add_share(self) -> None:
         path = filedialog.askdirectory(title="选择要共享的目录", mustexist=True)

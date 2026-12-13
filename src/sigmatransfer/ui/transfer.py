@@ -94,7 +94,11 @@ class TransferMixin:
             self._indeterminate = False
         if ok:
             self.progress.configure(value=100)
-        self.progress_var.set(message)
+            self.progress_var.set(message)
+        else:
+            # 取消或失败后进度条清零，避免残留上一次的百分比
+            self.progress.configure(value=0)
+            self.progress_var.set("" if cancelled else message)
         self._set_footer(message)
         self._update_action_state()
         if not ok and not cancelled:

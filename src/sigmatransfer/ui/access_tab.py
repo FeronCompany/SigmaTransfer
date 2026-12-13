@@ -37,6 +37,8 @@ class AccessTabMixin:
         ttk.Label(head, text="局域网设备", font=FONT_BOLD).pack(side="left")
         self.peer_count_var = tk.StringVar(value="0 台")
         ttk.Label(head, textvariable=self.peer_count_var, style="Hint.TLabel").pack(side="right")
+        self.self_status_var = tk.StringVar(value="本机：共享已关闭")
+        ttk.Label(left, textvariable=self.self_status_var, style="Hint.TLabel").pack(anchor="w", pady=(2, 0))
         peer_box = ttk.Frame(left)
         peer_box.pack(fill="both", expand=True, pady=(6, 6))
         self.peer_tree = ttk.Treeview(peer_box, columns=("addr",), show="tree headings", selectmode="browse")
@@ -54,7 +56,7 @@ class AccessTabMixin:
         pbtns = ttk.Frame(left)
         pbtns.pack(fill="x")
         ttk.Button(pbtns, text="手动连接", command=self._manual_connect).pack(side="left")
-        ttk.Label(pbtns, text="设备列表自动刷新", style="Hint.TLabel").pack(side="left", padx=(10, 0))
+        ttk.Label(pbtns, text="只显示其他设备（VPN 可能阻断局域网）", style="Hint.TLabel").pack(side="left", padx=(10, 0))
 
         right = ttk.Frame(paned, padding=(8, 0, 0, 0))
         paned.add(right, weight=4)
@@ -107,6 +109,7 @@ class AccessTabMixin:
         self.btn_delete.pack(side="left", padx=(6, 0))
         self.btn_edit = ttk.Button(actions, text="编辑文本", command=self._edit_remote_text)
         self.btn_edit.pack(side="left", padx=(6, 0))
+        ttk.Label(actions, text="Ctrl 可多选文件夹一起下载", style="Hint.TLabel").pack(side="left", padx=(12, 0))
         self.cancel_btn = ttk.Button(actions, text="取消传输", command=self._cancel_transfer, state="disabled")
         self.cancel_btn.pack(side="right")
 
@@ -220,6 +223,8 @@ class AccessTabMixin:
     def _on_peer_info(self, peer: Peer, info: dict[str, Any], silent: bool = False) -> None:
         self.peer_info_cache[peer.id] = info
         self._silent_failures = 0
+        if self.ctx.discovery.learn(info.get("peers") or []):
+            self._refresh_peers()
         name = str(info.get("name") or peer.name)
         if name != peer.name:
             peer.name = name
@@ -541,6 +546,24 @@ class AccessTabMixin:
             return
         if not any(p.id == peer.id for p in self.ctx.discovery.snapshot()):
             self._handle_peer_lost(peer, "设备已离开局域网或停止共享")
+
+    def _gossip_peers(self) -> None:
+        """向已发现的设备询问它认识的设备，补齐广播覆盖不到的机器。"""
+        now = time.time()
+        for peer in self.ctx.discovery.snapshot():
+            if now - self._gossip_at.get(peer.id, 0.0) < 30.0:
+                continue
+            self._gossip_at[peer.id] = now
+            client = PeerClient(peer.ip, peer.port)
+
+            def work(target: PeerClient = client) -> dict[str, Any]:
+                return target.info(timeout=3.0)
+
+            def ok(info: dict[str, Any]) -> None:
+                if self.ctx.discovery.learn(info.get("peers") or []):
+                    self._refresh_peers()
+
+            self._run_async(work, ok, lambda _exc: None)
 
     def _refresh_view(self, silent: bool) -> None:
         if self.current_peer is None:
