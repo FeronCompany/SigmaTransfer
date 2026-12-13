@@ -21,6 +21,7 @@ from . import APP_NAME
 DEFAULT_HTTP_PORT = 50777
 DEFAULT_DISCOVERY_PORT = 50778
 MAX_AUTH_FAILURES = 3
+FILE_ERROR_POLICIES = ("ask", "skip", "abort")
 
 
 def app_dir() -> Path:
@@ -146,6 +147,11 @@ class Config:
         self.shares: list[Share] = []
         self.blocked: list[BlockedIP] = []
         self.auto_start_server: bool = False
+        # 单个文件失败时的处理方式：ask 每次询问 / skip 自动跳过 / abort 立即停止
+        self.on_file_error: str = "ask"
+        self.skip_over_mb: int = 0
+        self.auto_reconnect: bool = True
+        self.transfer_retries: int = 3
         self.load()
 
     # ---------- 持久化 ----------
@@ -163,6 +169,14 @@ class Config:
             self.discovery_port = int(data.get("discovery_port") or DEFAULT_DISCOVERY_PORT)
             self.download_dir = str(data.get("download_dir") or default_download_dir())
             self.auto_start_server = bool(data.get("auto_start_server", False))
+            policy = str(data.get("on_file_error") or "").strip().lower()
+            if policy not in FILE_ERROR_POLICIES:
+                # 兼容旧版布尔开关：跳过=True 改为每次询问，False 改为立即停止
+                policy = "ask" if data.get("skip_failed_files", True) else "abort"
+            self.on_file_error = policy
+            self.skip_over_mb = max(0, int(data.get("skip_over_mb") or 0))
+            self.auto_reconnect = bool(data.get("auto_reconnect", True))
+            self.transfer_retries = max(0, min(10, int(data.get("transfer_retries", 3))))
             if not data.get("autostart_default_off"):
                 # 旧版本默认开机共享，升级后统一改为默认关闭（只需迁移一次）
                 self.auto_start_server = False
@@ -193,6 +207,10 @@ class Config:
                 "discovery_port": self.discovery_port,
                 "download_dir": self.download_dir,
                 "auto_start_server": self.auto_start_server,
+                "on_file_error": self.on_file_error,
+                "skip_over_mb": self.skip_over_mb,
+                "auto_reconnect": self.auto_reconnect,
+                "transfer_retries": self.transfer_retries,
                 "autostart_default_off": True,
                 "code_salt": self.code_salt,
                 "code_hash": self.code_hash,

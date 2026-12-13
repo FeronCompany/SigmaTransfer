@@ -173,20 +173,43 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(500, {"error": "internal", "message": f"服务内部错误：{exc}"})
 
     # ---------- 下载 ----------
+    def _range_start(self, size: int) -> tuple[int, bool]:
+        """解析 Range 请求头，支持断线续传；返回（起始偏移, 是否部分内容）。"""
+        header = (self.headers.get("Range") or "").strip()
+        if not header.startswith("bytes=") or size <= 0:
+            return 0, False
+        raw = header[len("bytes="):].split(",")[0].strip()
+        begin = raw.split("-")[0].strip()
+        if not begin.isdigit():
+            return 0, False
+        return min(int(begin), size), True
+
     def _download(self, query: dict[str, str]) -> None:
         target, _share = self.service.open_download(
             self._client_ip(), query.get("share_id", ""), query.get("path", ""), self._token(query)
         )
         size = target.stat().st_size
         filename = quote(target.name.encode("utf-8"))
+        start, partial = self._range_start(size)
+        if partial and start >= size:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         try:
-            self.send_response(200)
+            self.send_response(206 if partial else 200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(size - start))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
             self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{filename}")
             self.end_headers()
-            remaining = size
+            remaining = size - start
             with open(target, "rb") as fh:
+                if start:
+                    fh.seek(start)
                 while remaining > 0:
                     chunk = fh.read(min(CHUNK, remaining))
                     if not chunk:

@@ -95,6 +95,42 @@ class SettingsTabMixin:
             row=len(rows) + 1, column=1, sticky="w", pady=(14, 0)
         )
 
+        opts = ttk.LabelFrame(tab, text="传输选项", padding=14)
+        opts.pack(fill="x", pady=(12, 0))
+        self.var_error_policy = tk.StringVar(value=self.ctx.config.on_file_error)
+        self.var_skip_over = tk.StringVar(value=str(self.ctx.config.skip_over_mb))
+        self.var_reconnect = tk.BooleanVar(value=self.ctx.config.auto_reconnect)
+        self.var_retries = tk.StringVar(value=str(self.ctx.config.transfer_retries))
+
+        ttk.Label(opts, text="遇到文件错误时（没有权限、文件被占用、读取失败等）：", font=FONT_BOLD).grid(
+            row=0, column=0, columnspan=3, sticky="w"
+        )
+        policy_row = ttk.Frame(opts)
+        policy_row.grid(row=1, column=0, columnspan=3, sticky="w", pady=(4, 0))
+        for value, text in (
+            ("ask", "每次询问（可重试该文件或跳过）"),
+            ("skip", "自动跳过并继续传输其余文件"),
+            ("abort", "立即停止整批传输"),
+        ):
+            ttk.Radiobutton(policy_row, text=text, value=value, variable=self.var_error_policy).pack(
+                side="left", padx=(0, 18)
+            )
+        ttk.Checkbutton(
+            opts, text="连接中断后自动重连（最多尝试 8 次，期间保留当前目录视图）", variable=self.var_reconnect
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+
+        size_row = ttk.Frame(opts)
+        size_row.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Label(size_row, text="跳过超过").pack(side="left")
+        ttk.Entry(size_row, textvariable=self.var_skip_over, width=8).pack(side="left", padx=(6, 6))
+        ttk.Label(size_row, text="MB 的文件（0 表示不限制）").pack(side="left")
+        ttk.Label(size_row, text="断线重试次数").pack(side="left", padx=(18, 0))
+        ttk.Entry(size_row, textvariable=self.var_retries, width=6).pack(side="left", padx=(6, 6))
+        ttk.Button(size_row, text="保存传输选项", command=self._save_transfer_options).pack(side="left", padx=(8, 0))
+        ttk.Label(opts, text="修改后立即生效，无需重启共享服务。", style="Hint.TLabel").grid(
+            row=4, column=0, columnspan=3, sticky="w", pady=(8, 0)
+        )
+
         info = ttk.LabelFrame(tab, text="关于", padding=14)
         info.pack(fill="both", expand=True, pady=(12, 0))
         ips = "、".join(local_ipv4_addresses()) or "未获取到局域网地址"
@@ -152,6 +188,30 @@ class SettingsTabMixin:
                 "设置已保存。共享当前处于关闭状态，点击窗口右上角「开启共享」即可开始分享。",
                 parent=self,
             )
+
+    def _save_transfer_options(self) -> None:
+        try:
+            skip_over = int(self.var_skip_over.get().strip() or 0)
+            retries = int(self.var_retries.get().strip() or 0)
+        except ValueError:
+            messagebox.showerror("保存失败", "「跳过大小」与「重试次数」必须是整数。", parent=self)
+            return
+        if skip_over < 0 or not (0 <= retries <= 10):
+            messagebox.showerror("保存失败", "「跳过大小」不能小于 0，「重试次数」应在 0 - 10 之间。", parent=self)
+            return
+        cfg = self.ctx.config
+        cfg.on_file_error = str(self.var_error_policy.get() or "ask")
+        cfg.skip_over_mb = skip_over
+        cfg.auto_reconnect = bool(self.var_reconnect.get())
+        cfg.transfer_retries = retries
+        cfg.save()
+        policy_text = {"ask": "每次询问", "skip": "自动跳过", "abort": "立即停止"}.get(cfg.on_file_error, "每次询问")
+        self.ctx.log(
+            f"传输选项已更新：文件错误处理={policy_text}，跳过超过 {skip_over} MB，"
+            f"自动重连={cfg.auto_reconnect}，断线重试 {retries} 次"
+        )
+        self._set_footer("传输选项已保存")
+        messagebox.showinfo("已保存", "传输选项已保存，立即生效。", parent=self)
 
     def _restart_network(self, notify: bool = False) -> None:
         ok, error = self.ctx.restart_network()

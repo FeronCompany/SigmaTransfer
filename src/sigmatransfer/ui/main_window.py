@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from .. import APP_TITLE, APP_VERSION
 from ..app import AppContext
+from ..client import PauseGate
 from ..network import local_ipv4_addresses
 from .access_tab import AccessTabMixin
 from .icon import apply_window_icon
@@ -44,9 +45,14 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
         self.list_seq = 0
         self.transferring = False
         self.transfer_cancel: threading.Event | None = None
+        self.transfer_pause: PauseGate | None = None
+        self._skipped: list[tuple[str, str]] = []
+        self._error_choice: str | None = None
+        self._reconnect: dict[str, Any] | None = None
         self._indeterminate = False
         self._last_progress = (0.0, 0)
         self._speed = 0.0
+        self._progress_text = ""
         self._peer_signature: tuple[Any, ...] | None = None
         self._remote_signature: tuple[Any, ...] | None = None
         self._share_signature: tuple[Any, ...] | None = None
@@ -286,6 +292,9 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
     def _should_auto_refresh_remote(self) -> bool:
         if self.current_peer is None or self.transferring:
             return False
+        if self._reconnect is not None:
+            # 重连过程中暂停自动刷新，避免与重连请求互相干扰
+            return False
         if time.time() < self._remote_refresh_at:
             return False
         if self.state() == "iconic" or self.grab_current() is not None:
@@ -297,6 +306,10 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
 
     def _manual_refresh(self) -> None:
         self._refresh_peers(force=True)
+        if self._reconnect is not None:
+            # 正在自动重连时按 F5 立即重试一次
+            self._attempt_reconnect()
+            return
         if self.current_peer is not None:
             self._remote_refresh_at = time.time() + 6.0
             self._refresh_view(silent=False)
@@ -323,6 +336,9 @@ class MainWindow(SharesTabMixin, AccessTabMixin, TransferMixin, SettingsTabMixin
                 return
             if self.transfer_cancel is not None:
                 self.transfer_cancel.set()
+            if self.transfer_pause is not None:
+                self.transfer_pause.resume()
+        self._stop_reconnect()
         try:
             self.ctx.shutdown()
         except Exception:  # noqa: BLE001

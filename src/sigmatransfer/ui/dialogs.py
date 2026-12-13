@@ -169,6 +169,56 @@ def prompt_connect(parent: tk.Misc) -> tuple[str, int] | None:
     return result if isinstance(result, tuple) else None
 
 
+def ask_file_error(
+    parent: tk.Misc,
+    name: str,
+    reason: str,
+    attempt: int = 1,
+    remaining: int = 0,
+) -> tuple[str, bool]:
+    """单个文件传输失败时的选择：返回 (retry|skip|abort, 是否对本次传输剩余失败项沿用)。"""
+    dlg = _BaseDialog(parent, "文件传输失败")
+    ttk.Label(dlg.body, text=f"「{name}」传输失败", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w")
+    detail = f"原因：{reason}"
+    if attempt > 1:
+        detail += f"（已尝试 {attempt} 次）"
+    if remaining > 0:
+        detail += f"\n本次传输还剩 {remaining} 个项目未处理。"
+    ttk.Label(dlg.body, text=detail, wraplength=380, justify="left").pack(anchor="w", pady=(6, 0))
+
+    ttk.Label(
+        dlg.body,
+        text="可以重试该文件，或跳过它继续传输其余文件。",
+        wraplength=380,
+        justify="left",
+        style="Hint.TLabel",
+    ).pack(anchor="w", pady=(8, 0))
+
+    apply_rest = tk.BooleanVar(value=False)
+    ttk.Checkbutton(dlg.body, text="本次传输中其余失败项也这样处理", variable=apply_rest).pack(
+        anchor="w", pady=(10, 0)
+    )
+
+    buttons = ttk.Frame(dlg.body)
+    buttons.pack(fill="x", pady=(14, 0))
+
+    def choose(value: str) -> None:
+        dlg.result = (value, bool(apply_rest.get()))
+        dlg.destroy()
+
+    ttk.Button(buttons, text="放弃剩余传输", command=lambda: choose("abort")).pack(side="left")
+    ttk.Button(buttons, text="跳过此文件", command=lambda: choose("skip")).pack(side="right")
+    ttk.Button(buttons, text="重试该文件", style="Accent.TButton", command=lambda: choose("retry")).pack(
+        side="right", padx=(0, 8)
+    )
+
+    dlg.bind("<Escape>", lambda _e: choose("skip"))
+    result = dlg.show()
+    if isinstance(result, tuple) and len(result) == 2:
+        return str(result[0]), bool(result[1])
+    return "skip", False
+
+
 class TextEditorDialog(tk.Toplevel):
     """远程文本文件编辑器。"""
 

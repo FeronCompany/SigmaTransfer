@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import tempfile
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -17,6 +18,8 @@ from .dialogs import TextEditorDialog, prompt_code, prompt_connect, prompt_text
 FONT_BOLD = ("Microsoft YaHei UI", 9, "bold")
 FONT_MONO = ("Consolas", 9)
 MAX_EDIT_SIZE = 2 * 1024 * 1024
+RECONNECT_LIMIT = 8
+RECONNECT_INTERVAL_MS = 2000
 
 
 class AccessTabMixin:
@@ -112,6 +115,8 @@ class AccessTabMixin:
         ttk.Label(actions, text="Ctrl 可多选文件夹一起下载", style="Hint.TLabel").pack(side="left", padx=(12, 0))
         self.cancel_btn = ttk.Button(actions, text="取消传输", command=self._cancel_transfer, state="disabled")
         self.cancel_btn.pack(side="right")
+        self.pause_btn = ttk.Button(actions, text="暂停", command=self._toggle_pause, state="disabled")
+        self.pause_btn.pack(side="right", padx=(0, 6))
 
         progress_row = ttk.Frame(right)
         progress_row.pack(fill="x", pady=(6, 0))
@@ -177,6 +182,8 @@ class AccessTabMixin:
     def _select_peer(self, peer: Peer) -> None:
         if peer is self.current_peer and self._info_pending:
             return
+        if self._reconnect is not None and self._reconnect.get("peer") is not peer:
+            self._stop_reconnect()
         self.current_peer = peer
         self._info_pending = False
         self.current_share = None
@@ -484,6 +491,10 @@ class AccessTabMixin:
             else:
                 messagebox.showerror("连接失败", str(exc), parent=self)
             return
+        if code == "share_not_found" and self.current_share is not None:
+            self._back_to_root()
+            self._set_footer("该共享文件夹已被对方关闭，已返回共享列表")
+            return
         if code in ("need_auth", "blocked"):
             peer = self.current_peer
             if share is not None:
@@ -506,6 +517,11 @@ class AccessTabMixin:
         messagebox.showerror("操作失败", str(exc), parent=self)
 
     def _note_refresh_failure(self, exc: Exception) -> None:
+        if getattr(exc, "code", "") == "share_not_found":
+            # 重连回来时对方可能已取消该共享，退回共享列表继续浏览
+            self._back_to_root()
+            self._set_footer("该共享文件夹已被对方关闭，已返回共享列表")
+            return
         if getattr(exc, "code", "") == "network":
             self._silent_failures += 1
         self._set_footer(f"自动刷新失败：{exc}")
@@ -513,7 +529,115 @@ class AccessTabMixin:
             self._handle_peer_lost(self.current_peer, str(exc))
 
     def _handle_peer_lost(self, peer: Peer, reason: str) -> None:
-        """服务端停止共享或断线时统一清理界面并提示用户。"""
+        """连接中断：先自动重连，多次失败后才清理界面并提示用户。"""
+        if self.current_peer is None or peer is not self.current_peer:
+            return
+        if self._reconnect is not None:
+            return
+        self.ctx.log(f"连接中断：{peer.name}（{peer.address}）{reason}")
+        if not getattr(self.ctx.config, "auto_reconnect", True):
+            self._finalize_peer_lost(peer, reason)
+            return
+        self._reconnect = {
+            "peer": peer,
+            "share": self.current_share,
+            "path": self.current_path,
+            "attempts": 0,
+            "reason": reason,
+        }
+        self._silent_failures = 0
+        self._set_footer(f"与 {peer.name} 的连接中断，正在自动重连…")
+        self.after(600, self._attempt_reconnect)
+
+    def _stop_reconnect(self) -> None:
+        if self._reconnect is not None:
+            self._reconnect = None
+            self.ctx.log("已停止自动重连")
+
+    def _attempt_reconnect(self) -> None:
+        state = self._reconnect
+        if state is None:
+            return
+        peer: Peer = state["peer"]
+        if self.current_peer is not peer:
+            self._stop_reconnect()
+            return
+        if self.transferring:
+            # 传输线程有自己的重试逻辑，先让它自行恢复
+            self.after(RECONNECT_INTERVAL_MS, self._attempt_reconnect)
+            return
+        attempts = int(state.get("attempts") or 0) + 1
+        state["attempts"] = attempts
+        if attempts > RECONNECT_LIMIT:
+            self._finalize_peer_lost(peer, str(state.get("reason") or "重连超时"))
+            return
+        live = self.peer_rows.get(peer.id)
+        if live is not None:
+            # 对方可能重启过服务并换了端口，用最新的发现结果重连
+            peer.ip, peer.port = live.ip, live.port
+        self._set_footer(f"正在重连 {peer.name}（第 {attempts}/{RECONNECT_LIMIT} 次）…")
+        client = PeerClient(peer.ip, peer.port, timeout=4.0)
+        token = self.tokens.get(peer.id, "")
+
+        def work() -> dict[str, Any]:
+            if not client.ping():
+                raise RemoteError(0, "network", f"{peer.address} 无响应")
+            return client.info(token)
+
+        def ok(info: dict[str, Any]) -> None:
+            self._on_reconnected(peer, info)
+
+        def fail(exc: Exception) -> None:
+            if self._reconnect is None or self.current_peer is not peer:
+                return
+            self._set_footer(f"重连失败（{exc}），{RECONNECT_INTERVAL_MS // 1000} 秒后重试…")
+            self.after(RECONNECT_INTERVAL_MS, self._attempt_reconnect)
+
+        self._run_async(work, ok, fail)
+
+    def _on_reconnected(self, peer: Peer, info: dict[str, Any]) -> None:
+        state = self._reconnect
+        if state is None or self.current_peer is not peer:
+            return
+        attempts = int(state.get("attempts") or 1)
+        target_share = state.get("share")
+        target_path = str(state.get("path") or "")
+        self._reconnect = None
+        self._silent_failures = 0
+        self._offline_notified.discard(peer.id)
+        self.peer_info_cache[peer.id] = info
+        self.ctx.log(f"重连成功：{peer.name}（{peer.address}），第 {attempts} 次尝试")
+        if self.ctx.discovery.learn(info.get("peers") or []):
+            self._refresh_peers()
+        name = str(info.get("name") or peer.name)
+        if name != peer.name:
+            peer.name = name
+            self._refresh_peers()
+        self.device_label_var.set(f"{peer.name}（{peer.address}）")
+        if not info.get("authorized", True):
+            # 对方重新设置了分享码，需要重新输入
+            self.tokens.pop(peer.id, None)
+            self.current_share = None
+            self.current_path = ""
+            self._remote_signature = None
+            self._share_signature = None
+            self._on_peer_info(peer, info, silent=False)
+            return
+        if target_share is None:
+            self.current_share = None
+            self.current_path = ""
+            self._render_share_root(info, silent=False)
+            self._set_footer(f"已重新连接 {peer.name}")
+            return
+        self.current_share = target_share
+        self.current_path = target_path
+        self._remote_signature = None
+        self._load_dir(target_path)
+        self._set_footer(f"已重新连接 {peer.name}，继续浏览")
+
+    def _finalize_peer_lost(self, peer: Peer, reason: str) -> None:
+        """重连失败（或未开启自动重连）后清理界面并提示用户。"""
+        self._reconnect = None
         if self.current_peer is None or peer is not self.current_peer:
             return
         if peer.id in self._offline_notified:
@@ -532,11 +656,12 @@ class AccessTabMixin:
         self.path_var.set("/")
         self.device_label_var.set("未连接")
         self._update_action_state()
-        self._set_footer(f"{peer.name} 已停止共享或断开连接")
-        self.ctx.log(f"连接断开：{peer.name}（{peer.address}）{reason}")
+        self._set_footer(f"{peer.name} 已停止共享或断开连接，自动重连已放弃")
+        self.ctx.log(f"自动重连失败，已断开：{peer.name}（{peer.address}）{reason}")
         messagebox.showwarning(
             "连接已断开",
-            f"设备「{peer.name}」已停止共享或断开连接。\n\n浏览已结束，待对方重新开启共享后可再次选择该设备。",
+            f"设备「{peer.name}」已停止共享或断开连接，自动重连未能恢复。\n\n"
+            "浏览已结束，待对方重新开启共享后可再次选择该设备（双击左侧设备可手动重连）。",
             parent=self,
         )
 
